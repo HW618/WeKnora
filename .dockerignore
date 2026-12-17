@@ -22,11 +22,10 @@
 **/*.pyc
 
 # Node / 前端
-# 注意:build-ui 用的 context 是 ./frontend,根 .dockerignore 对它无效,
-# 其它镜像(app/docreader/sandbox)的 Dockerfile 都不引用 frontend/,
-# 所以这里可以直接排除整个 frontend/ 目录。
+# docker/Dockerfile.personal 会在构建期编译前端，因此不能排除 frontend/ 源码；
+# 只排除依赖和本地产物。
 **/node_modules/
-frontend/
+frontend/dist/
 WeKnora-Chrome-Extension/
 
 # 日志 / 临时文件
@@ -42,6 +41,8 @@ WeKnora-lite
 /server
 /dist/
 /build/
+/web/
+/data/
 /artifacts/browserskill/
 cmd/desktop/build/bin/
 
@@ -56,6 +57,7 @@ test/data/mswag.txt
 # 敏感文件
 .env
 .env.lite
+.env.personal
 *.pem
 *.key
 *.crt

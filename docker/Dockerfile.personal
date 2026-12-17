@@ -1,0 +1,139 @@
+# WeKnora 个人私有化部署镜像
+#
+# 特点：
+# - 构建期注入 Edition=lite（单空间、单进程、SQLite + 内存队列/流 + 本地存储）
+# - 开启 sqlite_fts5（SQLite 全文检索）+ anydoc（进程内 Office 解析）
+# - 前端静态资源打包进 /app/web，由 app 直接托管，不再需要独立的 nginx 容器
+# - 文档解析（PDF / OCR / 扫描件 / 音视频）由 docker-compose.personal.yml 中的
+#   docreader 服务提供
+#
+# 构建（由 scripts/start-personal.sh 自动执行）：
+#   docker build -f docker/Dockerfile.personal -t weknora-personal-app:local .
+
+# ---------- Stage 1: 前端静态资源 ----------
+FROM node:24-bookworm-slim AS frontend-builder
+WORKDIR /frontend
+
+ARG NPM_REGISTRY=
+ARG NODE_MAX_OLD_SPACE_SIZE=4096
+ARG VITE_FRONTEND_COMMIT=unknown
+
+ENV VITE_IS_DOCKER=true
+ENV NODE_OPTIONS="--max-old-space-size=${NODE_MAX_OLD_SPACE_SIZE}"
+
+COPY frontend/package.json frontend/package-lock.json ./
+RUN if [ -n "$NPM_REGISTRY" ]; then \
+      npm ci --registry="$NPM_REGISTRY"; \
+    else \
+      npm ci; \
+    fi
+
+COPY frontend/ ./
+ENV VITE_FRONTEND_COMMIT=${VITE_FRONTEND_COMMIT}
+RUN npm run build
+
+# ---------- Stage 2: Go 后端 ----------
+FROM golang:1.26-bookworm AS builder
+WORKDIR /app
+
+ARG APT_MIRROR_ARG=
+ARG GOPRIVATE_ARG=
+ARG GOPROXY_ARG=
+ARG GOSUMDB_ARG=off
+
+ENV GOPRIVATE=${GOPRIVATE_ARG}
+ENV GOPROXY=${GOPROXY_ARG}
+ENV GOSUMDB=${GOSUMDB_ARG}
+
+RUN if [ -n "$APT_MIRROR_ARG" ]; then \
+      sed -i "s|http://deb.debian.org|${APT_MIRROR_ARG}|g; s|https://deb.debian.org|${APT_MIRROR_ARG}|g" \
+        /etc/apt/sources.list.d/debian.sources; \
+    fi && \
+    apt-get update && \
+    apt-get install -y --no-install-recommends \
+      git build-essential libsqlite3-dev curl ca-certificates pkg-config && \
+    rm -rf /var/lib/apt/lists/*
+
+# Go 模块缓存。go.mod replace 指向 ./third_party/anydoc-go，先放入其 go.mod。
+COPY go.mod go.sum ./
+COPY third_party/anydoc-go/go.mod third_party/anydoc-go/go.mod
+RUN --mount=type=cache,target=/go/pkg/mod go mod download
+
+# 预下载 DuckDB 的 spatial / excel 扩展，供数据分析工具启动时加载。
+COPY cmd/download cmd/download
+RUN --mount=type=cache,target=/go/pkg/mod go run cmd/download/duckdb/duckdb.go
+
+# Rust 工具链：构建 anydoc 进程内 Office 解析器静态库。
+ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo
+ENV PATH=/usr/local/cargo/bin:$PATH
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+      | sh -s -- -y --profile minimal --default-toolchain stable
+
+COPY . .
+
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/app/third_party/anydoc-go/target \
+    ./scripts/build-anydoc-lib.sh
+
+# 前端产物交由 app 直接托管（Lite 模式自动读取 ./web，或由 WEKNORA_WEB_DIR 指定）。
+COPY --from=frontend-builder /frontend/dist ./web
+
+ARG VERSION_ARG=
+ARG COMMIT_ID_ARG=unknown
+ARG BUILD_TIME_ARG=
+
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    export GO_VERSION="$(go version | awk '{print $3}')"; \
+    VERSION="${VERSION_ARG:-$(cat VERSION)}"; \
+    COMMIT_ID="${COMMIT_ID_ARG:-unknown}"; \
+    BUILD_TIME="${BUILD_TIME_ARG:-$(date -u '+%Y-%m-%d %H:%M:%S UTC')}"; \
+    LDFLAGS="-w -s -X 'github.com/Tencent/WeKnora/internal/handler.Version=${VERSION}' -X 'github.com/Tencent/WeKnora/internal/handler.Edition=lite' -X 'github.com/Tencent/WeKnora/internal/handler.CommitID=${COMMIT_ID}' -X 'github.com/Tencent/WeKnora/internal/handler.BuildTime=${BUILD_TIME}' -X 'github.com/Tencent/WeKnora/internal/handler.GoVersion=${GO_VERSION}' -X 'google.golang.org/protobuf/reflect/protoregistry.conflictPolicy=warn'"; \
+    CGO_ENABLED=1 CGO_CFLAGS="-Wno-deprecated-declarations" \
+    go build -tags "sqlite_fts5 anydoc" -ldflags "${LDFLAGS}" -o /app/WeKnora ./cmd/server
+
+RUN --mount=type=cache,target=/go/pkg/mod \
+    cp -r /go/pkg/mod/github.com/yanyiwu/ /app/yanyiwu/
+
+# ---------- Stage 3: 精简运行时 ----------
+FROM debian:12.12-slim
+WORKDIR /app
+
+ARG APT_MIRROR_ARG=
+
+RUN if [ -n "$APT_MIRROR_ARG" ]; then \
+      sed -i "s|http://deb.debian.org|${APT_MIRROR_ARG}|g; s|https://deb.debian.org|${APT_MIRROR_ARG}|g" \
+        /etc/apt/sources.list.d/debian.sources; \
+    fi && \
+    apt-get update && \
+    apt-get install -y --no-install-recommends \
+      ca-certificates tzdata libsqlite3-0 libstdc++6 libgomp1 curl gosu && \
+    rm -rf /var/lib/apt/lists/*
+
+RUN useradd --create-home --home-dir /apphome --shell /bin/bash appuser
+
+RUN mkdir -p /data/files /apphome/.duckdb && \
+    chown -R appuser:appuser /data /apphome
+
+# 分词词典（gojieba 运行时按模块路径读取）
+COPY --from=builder /app/yanyiwu/ /go/pkg/mod/github.com/yanyiwu/
+
+# 应用、配置与前端静态资源
+COPY --from=builder /app/WeKnora /app/WeKnora
+COPY --from=builder /app/config /app/config
+COPY --from=builder /app/web /app/web
+COPY --from=builder /app/migrations /app/migrations
+COPY --from=builder /app/dataset/samples /app/dataset/samples
+COPY --from=builder /root/.duckdb /apphome/.duckdb
+COPY LICENSE THIRD_PARTY_NOTICES.md ./
+
+# 容器入口：修正 /data 属主、生成前端运行时配置、降权启动
+COPY docker/personal-entrypoint.sh /app/scripts/personal-entrypoint.sh
+RUN chmod +x /app/scripts/personal-entrypoint.sh && \
+    chown -R appuser:appuser /apphome/.duckdb
+
+EXPOSE 8080
+
+ENTRYPOINT ["/app/scripts/personal-entrypoint.sh"]
+CMD ["./WeKnora"]

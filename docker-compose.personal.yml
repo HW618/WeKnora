@@ -1,0 +1,124 @@
+# WeKnora 个人私有化部署（极简依赖）
+#
+# 架构：2 个容器，零外部服务
+#   app       自定义 Lite 镜像：SQLite(FTS5 + sqlite-vec) + 内存队列/流 + 本地文件存储
+#             内置前端静态资源，直接提供 Web 页面与 API（http://localhost:8080）
+#   docreader 官方文档解析服务：PDF / 扫描件 OCR / 音视频 / 复杂 Office 解析
+#             （仅容器网络内可达，不对外暴露端口）
+#
+# 使用方式：
+#   ./scripts/start-personal.sh          # 自动生成 .env.personal、构建并启动
+#   ./scripts/start-personal.sh logs     # 查看日志
+#   ./scripts/start-personal.sh down     # 停止
+#
+# 手动执行等价命令：
+#   cp .env.personal.example .env.personal   # 填好密钥（可用 openssl 生成）
+#   docker compose --env-file .env.personal -f docker-compose.personal.yml up -d --build
+#
+# 说明：
+# - 所有可调项都在 .env.personal；不使用的配置项无需填写。
+# - 数据持久化在 ${DATA_DIR:-./data}（weknora.db + files/），备份该目录即可。
+# - 单副本部署：内存队列/流不跨进程，请勿 scale app。
+
+name: weknora-personal
+
+services:
+  app:
+    image: weknora-personal-app:local
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.personal
+      args:
+        NPM_REGISTRY: ${NPM_REGISTRY:-}
+        APT_MIRROR_ARG: ${APT_MIRROR_ARG:-}
+        GOPROXY_ARG: ${GOPROXY_ARG:-}
+        VERSION_ARG: ${VERSION_ARG:-}
+    container_name: weknora-personal-app
+    ports:
+      - "${APP_PORT:-8080}:8080"
+    volumes:
+      - ${DATA_DIR:-./data}:/data
+    environment:
+      # ---- 基础 ----
+      - TZ=${TZ:-Asia/Shanghai}
+      - GIN_MODE=${GIN_MODE:-release}
+      - LOG_LEVEL=${LOG_LEVEL:-info}
+      - AUTO_MIGRATE=true
+      - WEKNORA_WEB_DIR=/app/web
+      # ---- 安全（必须设置，见 .env.personal.example）----
+      - JWT_SECRET=${JWT_SECRET:?JWT_SECRET is required; run scripts/start-personal.sh or set it in .env.personal}
+      - SYSTEM_AES_KEY=${SYSTEM_AES_KEY:?SYSTEM_AES_KEY is required; run scripts/start-personal.sh or set it in .env.personal}
+      - DISABLE_REGISTRATION=${DISABLE_REGISTRATION:-false}
+      # ---- 数据库：SQLite（单文件 + WAL）----
+      - DB_DRIVER=sqlite
+      - DB_PATH=/data/weknora.db
+      # ---- 检索引擎：SQLite FTS5 + sqlite-vec（无需向量库）----
+      - RETRIEVE_DRIVER=sqlite
+      # ---- 文件存储：本地目录（无需 MinIO/对象存储）----
+      - STORAGE_TYPE=local
+      - LOCAL_STORAGE_BASE_DIR=/data/files
+      # ---- 流/队列/缓存：进程内存（无需 Redis）----
+      - STREAM_MANAGER_TYPE=memory
+      # ---- 关闭知识图谱（无需 Neo4j）----
+      - NEO4J_ENABLE=false
+      - ENABLE_GRAPH_RAG=false
+      # ---- 文档解析：docreader 服务（PDF / OCR / 音视频）----
+      - DOCREADER_ADDR=docreader:50051
+      - DOCREADER_TRANSPORT=grpc
+      - GRPC_AUTH_TOKEN=${GRPC_AUTH_TOKEN:?GRPC_AUTH_TOKEN is required; run scripts/start-personal.sh or set it in .env.personal}
+      - GRPC_TLS_ENABLED=false
+      # ---- 上传与并发 ----
+      - MAX_FILE_SIZE_MB=${MAX_FILE_SIZE_MB:-50}
+      - CONCURRENCY_POOL_SIZE=${CONCURRENCY_POOL_SIZE:-3}
+      # ---- 模型服务（模型本身在 Web UI 里配置）----
+      # 仅本地 Ollama 使用 OLLAMA_BASE_URL；云 API（OpenAI/DeepSeek 等）不需要
+      - OLLAMA_BASE_URL=${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+      - OLLAMA_OPTIONAL=${OLLAMA_OPTIONAL:-true}
+      # 访问宿主机/局域网模型服务时的 SSRF 白名单（逗号分隔，支持 IP/CIDR/域名）
+      - SSRF_WHITELIST=${SSRF_WHITELIST:-}
+      - SSRF_WHITELIST_EXTRA=${SSRF_WHITELIST_EXTRA:-host.docker.internal}
+      - WEKNORA_LANGUAGE=${WEKNORA_LANGUAGE:-}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      docreader:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    restart: unless-stopped
+
+  docreader:
+    image: wechatopenai/weknora-docreader:${WEKNORA_VERSION:-latest}
+    container_name: weknora-personal-docreader
+    expose:
+      - "50051"
+    environment:
+      - TZ=${TZ:-Asia/Shanghai}
+      - LOG_LEVEL=${LOG_LEVEL:-info}
+      - GRPC_AUTH_TOKEN=${GRPC_AUTH_TOKEN:?GRPC_AUTH_TOKEN is required; run scripts/start-personal.sh or set it in .env.personal}
+      - DOCREADER_IMAGE_OUTPUT_DIR=/tmp/docreader
+      - MAX_FILE_SIZE_MB=${MAX_FILE_SIZE_MB:-50}
+      - DOCREADER_GRPC_MAX_FILE_SIZE_MB=${MAX_FILE_SIZE_MB:-50}
+      - DOCREADER_PDF_RENDER_MAX_WORKERS=${DOCREADER_PDF_RENDER_MAX_WORKERS:-1}
+      - SSRF_WHITELIST=${SSRF_WHITELIST:-}
+      - SSRF_WHITELIST_EXTRA=${SSRF_WHITELIST_EXTRA:-host.docker.internal}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=1g,mode=1777
+    healthcheck:
+      test: ["CMD", "grpc_health_probe", "-addr=localhost:50051"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    restart: unless-stopped
